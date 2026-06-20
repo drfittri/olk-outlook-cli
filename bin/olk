@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""olk — control Microsoft Outlook (Legacy) on macOS from the command line.
+
+Thin launcher: parses args, calls the JXA dispatcher (olk.js) via osascript,
+prints results. Requires Outlook in *Legacy* mode (New Outlook toggle OFF).
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import textwrap
+
+JS = os.path.join(os.path.dirname(os.path.realpath(__file__)), "olk.js")
+
+
+def call(cmd, params=None):
+    """Run one JXA command, return its `data`, or exit on error."""
+    argv = ["osascript", "-l", "JavaScript", JS, cmd, json.dumps(params or {})]
+    out = subprocess.run(argv, capture_output=True, text=True)
+    raw = out.stdout.strip()
+    if not raw:
+        sys.exit(f"olk: no response (stderr: {out.stderr.strip()})")
+    try:
+        res = json.loads(raw)
+    except json.JSONDecodeError:
+        sys.exit(f"olk: bad response: {raw}\n{out.stderr.strip()}")
+    if not res.get("ok"):
+        sys.exit(f"olk: {res.get('error')}")
+    return res.get("data")
+
+
+def osa(script):
+    """Run an AppleScript, return stdout, or exit on error."""
+    out = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit(f"olk: {out.stderr.strip()}")
+    return out.stdout.strip()
+
+
+def aq(s):
+    """Quote a Python string as an AppleScript string literal."""
+    s = (s or "").replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + s + '"'
+
+
+def fmt_date(s):
+    return (s or "")[:16].replace("T", " ")
+
+
+def print_list(rows):
+    if not rows:
+        print("(no messages)")
+        return
+    for m in rows:
+        flag = "!" if m.get("flagged") else " "
+        unread = "●" if m.get("unread") else " "
+        att = "📎" if m.get("hasAttachments") else " "
+        print(f"{m['id']:>6} {unread}{flag}{att} {fmt_date(m.get('date')):<16} "
+              f"{(m.get('from') or '')[:32]:<32} {(m.get('subject') or '')[:60]}")
+
+
+# ---- subcommand handlers -------------------------------------------------
+
+def c_accounts(a):
+    for x in call("accounts"):
+        print(f"{x['type']:<10} {x.get('name','')}  <{x.get('email','')}>")
+
+
+def c_folders(a):
+    for f in call("folders"):
+        n = f.get("name") or "(unnamed)"
+        u = f.get("unread") or 0
+        print(f"{u:>5}  {n}")
+
+
+def c_list(a):
+    print_list(call("list", {"folder": a.folder, "n": a.n, "unread": a.unread}))
+
+
+def c_search(a):
+    print_list(call("search", {"query": a.query, "folder": a.folder, "n": a.n}))
+
+
+def c_read(a):
+    m = call("read", {"id": a.id})
+    fr = m["from"]
+    print(f"From:    {fr.get('name') or ''} <{fr.get('address') or ''}>")
+    print(f"To:      {', '.join(r.get('address') or '' for r in m.get('to', []))}")
+    if m.get("cc"):
+        print(f"Cc:      {', '.join(r.get('address') or '' for r in m['cc'])}")
+    print(f"Date:    {fmt_date(m.get('date'))}")
+    print(f"Subject: {m.get('subject')}")
+    if m.get("attachments"):
+        print(f"Attach:  {', '.join(m['attachments'])}")
+    print("-" * 60)
+    print(m.get("body", ""))
+
+
+def _body(a):
+    if a.body is not None:
+        return a.body
+    if a.body_file:
+        return open(a.body_file).read()
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    return ""
+
+
+def c_send(a):
+    lines = [
+        'with timeout of 600 seconds',
+        'tell application "Microsoft Outlook"',
+        f'set m to make new outgoing message with properties '
+        f'{{subject:{aq(a.subject)}, content:{aq(_body(a))}}}',
+    ]
+    for addr in a.to:
+        lines.append(f'make new to recipient at m with properties {{email address:{{address:{aq(addr)}}}}}')
+    for addr in (a.cc or []):
+        lines.append(f'make new cc recipient at m with properties {{email address:{{address:{aq(addr)}}}}}')
+    for addr in (a.bcc or []):
+        lines.append(f'make new bcc recipient at m with properties {{email address:{{address:{aq(addr)}}}}}')
+    for f in (a.attach or []):
+        lines.append(f'make new attachment at m with properties {{file:POSIX file {aq(os.path.abspath(f))}}}')
+    lines.append('open m' if a.draft else 'send m')
+    lines += ['end tell', 'end timeout']
+    osa("\n".join(lines))
+    print("draft opened — review and send in Outlook." if a.draft else "sent.")
+
+
+def c_reply(a):
+    allflag = "true" if a.all else "false"
+    body = _body(a)
+    lines = [
+        'with timeout of 600 seconds',
+        'tell application "Microsoft Outlook"',
+        f'set r to reply to (message id {a.id}) opening window false reply to all {allflag}',
+    ]
+    if body:
+        lines.append(f'set content of r to {aq(body)} & return & return & (content of r)')
+    lines += ['send r', 'end tell', 'end timeout']
+    osa("\n".join(lines))
+    print("sent.")
+
+
+def c_delete(a):
+    for i in a.id:
+        call("delete", {"id": i})
+        print(f"deleted {i}")
+
+
+def c_move(a):
+    for i in a.id:
+        call("move", {"id": i, "to": a.to})
+        print(f"moved {i} -> {a.to}")
+
+
+def c_mark(a):
+    state = "read" if a.read else "unread"
+    for i in a.id:
+        call("mark", {"id": i, "state": state})
+        print(f"{i} -> {state}")
+
+
+def c_flag(a):
+    state = "off" if a.off else "on"
+    for i in a.id:
+        call("flag", {"id": i, "state": state})
+        print(f"{i} flag {state}")
+
+
+# ---- argument parser -----------------------------------------------------
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="olk", description="Control Microsoft Outlook (Legacy) from the CLI.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=textwrap.dedent("""\
+            examples:
+              olk list -n 10 --unread
+              olk read 448
+              olk search "invoice" -n 20
+              olk send --to a@b.com --subject Hi --body "yo"
+              echo "long body" | olk send --to a@b.com -s Hi
+              olk reply 92 --all --body "thanks"
+              olk move 448 --to Archive
+              olk mark 92 93 --read
+              olk delete 100
+        """))
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("accounts", help="list mail accounts").set_defaults(fn=c_accounts)
+    sub.add_parser("folders", help="list folders with unread counts").set_defaults(fn=c_folders)
+
+    s = sub.add_parser("list", help="list recent messages")
+    s.add_argument("-f", "--folder", default="inbox")
+    s.add_argument("-n", type=int, default=20)
+    s.add_argument("--unread", action="store_true")
+    s.set_defaults(fn=c_list)
+
+    s = sub.add_parser("search", help="search subject/body")
+    s.add_argument("query")
+    s.add_argument("-f", "--folder", default="inbox")
+    s.add_argument("-n", type=int, default=20)
+    s.set_defaults(fn=c_search)
+
+    s = sub.add_parser("read", help="show one message")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=c_read)
+
+    s = sub.add_parser("send", help="send (or draft) a message")
+    s.add_argument("--to", nargs="+", required=True)
+    s.add_argument("--cc", nargs="+")
+    s.add_argument("--bcc", nargs="+")
+    s.add_argument("-s", "--subject", default="")
+    s.add_argument("-b", "--body")
+    s.add_argument("--body-file")
+    s.add_argument("--attach", nargs="+")
+    s.add_argument("--draft", action="store_true", help="leave in Drafts, don't send")
+    s.set_defaults(fn=c_send)
+
+    s = sub.add_parser("reply", help="reply to a message")
+    s.add_argument("id", type=int)
+    s.add_argument("--all", action="store_true")
+    s.add_argument("-b", "--body")
+    s.add_argument("--body-file")
+    s.set_defaults(fn=c_reply)
+
+    s = sub.add_parser("delete", help="move message(s) to Deleted Items")
+    s.add_argument("id", type=int, nargs="+")
+    s.set_defaults(fn=c_delete)
+
+    s = sub.add_parser("move", help="move message(s) to a folder")
+    s.add_argument("id", type=int, nargs="+")
+    s.add_argument("--to", required=True)
+    s.set_defaults(fn=c_move)
+
+    s = sub.add_parser("mark", help="mark read/unread")
+    s.add_argument("id", type=int, nargs="+")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--read", action="store_true")
+    g.add_argument("--unread", action="store_true")
+    s.set_defaults(fn=c_mark)
+
+    s = sub.add_parser("flag", help="flag / unflag")
+    s.add_argument("id", type=int, nargs="+")
+    s.add_argument("--off", action="store_true")
+    s.set_defaults(fn=c_flag)
+
+    return p
+
+
+if __name__ == "__main__":
+    args = build_parser().parse_args()
+    args.fn(args)

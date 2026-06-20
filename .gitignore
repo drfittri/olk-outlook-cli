@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# editor
+.vscode/
+.idea/
+
+# python
+__pycache__/
+*.pyc
+
+# local / personal — never commit
+*.local
+.env
+config.local.*
